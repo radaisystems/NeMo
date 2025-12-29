@@ -60,6 +60,25 @@ python speech_to_text_eval.py \
     use_cer=False \
     only_score_manifest=True
 
+## To score a manifest with custom reference and hypothesis field names
+Use gt_text_attr_name for the reference field and pred_text_attr_name for the hypothesis field.
+
+python speech_to_text_eval.py \
+    dataset_manifest=<Mandatory: Path to an ASR dataset manifest file> \
+    only_score_manifest=True \
+    gt_text_attr_name=ref_canonicalized_strict \
+    pred_text_attr_name=hyp_canonicalized_strict
+
+## To skip rows based on a boolean field in the manifest
+Use skip_rows_if_field to specify a field name; rows where that field is truthy will be excluded.
+
+python speech_to_text_eval.py \
+    dataset_manifest=<Mandatory: Path to an ASR dataset manifest file> \
+    only_score_manifest=True \
+    gt_text_attr_name=ref_canonicalized_strict \
+    pred_text_attr_name=hyp_canonicalized_strict \
+    skip_rows_if_field=dropped_strict
+
 """
 
 import json
@@ -75,7 +94,6 @@ from nemo.collections.asr.metrics.wer import word_error_rate
 from nemo.collections.asr.parts.utils.transcribe_utils import (
     PunctuationCapitalization,
     TextProcessingConfig,
-    compute_metrics_per_sample,
 )
 from nemo.collections.common.metrics.punct_er import DatasetPunctuationErrorRate
 from nemo.core.config import hydra_runner
@@ -98,6 +116,12 @@ class EvaluationConfig(transcribe_speech.TranscriptionConfig):
 
     only_score_manifest: bool = False
     scores_per_sample: bool = False
+
+    # key for predicted/hypothesis text in manifest (when using only_score_manifest=True)
+    pred_text_attr_name: str = "pred_text"
+
+    # field name to check for skipping rows; if the field value is truthy, the row is skipped
+    skip_rows_if_field: Optional[str] = None
 
     text_processing: Optional[TextProcessingConfig] = field(
         default_factory=lambda: TextProcessingConfig(
@@ -141,18 +165,36 @@ def main(cfg: EvaluationConfig):
 
     ground_truth_text = []
     predicted_text = []
+    all_samples = []  # Store all samples for potential per-sample output
+    sample_evaluated = []  # Track which samples were evaluated (not skipped)
     invalid_manifest = False
+    total_samples = 0
+    skipped_samples = 0
     with open(transcription_cfg.output_filename, 'r') as f:
         for line in f:
             data = json.loads(line)
+            total_samples += 1
+            all_samples.append(data)
 
-            if "pred_text" not in data:
+            # Skip rows where the skip field is truthy
+            if cfg.skip_rows_if_field is not None and data.get(cfg.skip_rows_if_field, False):
+                skipped_samples += 1
+                sample_evaluated.append(False)
+                continue
+
+            if cfg.pred_text_attr_name not in data:
                 invalid_manifest = True
                 break
 
             ground_truth_text.append(data[cfg.gt_text_attr_name])
+            predicted_text.append(data[cfg.pred_text_attr_name])
+            sample_evaluated.append(True)
 
-            predicted_text.append(data["pred_text"])
+    if cfg.skip_rows_if_field is not None:
+        logging.info(
+            f"Skipped {skipped_samples}/{total_samples} samples where '{cfg.skip_rows_if_field}' was truthy. "
+            f"Evaluating on {total_samples - skipped_samples} samples."
+        )
 
     pc = PunctuationCapitalization(cfg.text_processing.punctuation_marks)
     if cfg.text_processing.separate_punctuation:
@@ -169,7 +211,7 @@ def main(cfg: EvaluationConfig):
     if invalid_manifest:
         raise ValueError(
             f"Invalid manifest provided: {transcription_cfg.output_filename} does not "
-            f"contain value for `pred_text`."
+            f"contain value for `{cfg.pred_text_attr_name}`."
         )
 
     if cfg.use_punct_er:
@@ -181,19 +223,24 @@ def main(cfg: EvaluationConfig):
         dper_obj.compute()
 
     if cfg.scores_per_sample:
-        metrics_to_compute = ["wer", "cer"]
+        # Compute per-sample WER/CER and write output manifest
+        # This respects skip_rows_if_field - skipped samples get no metrics added
+        eval_idx = 0
+        for i, sample in enumerate(all_samples):
+            if sample_evaluated[i]:
+                ref = ground_truth_text[eval_idx]
+                hyp = predicted_text[eval_idx]
+                sample_wer = word_error_rate(hypotheses=[hyp], references=[ref], use_cer=False)
+                sample_cer = word_error_rate(hypotheses=[hyp], references=[ref], use_cer=True)
+                sample["wer"] = round(100 * sample_wer, 2)
+                sample["cer"] = round(100 * sample_cer, 2)
+                eval_idx += 1
 
-        if cfg.use_punct_er:
-            metrics_to_compute.append("punct_er")
-
-        samples_with_metrics = compute_metrics_per_sample(
-            manifest_path=cfg.dataset_manifest,
-            reference_field=cfg.gt_text_attr_name,
-            hypothesis_field="pred_text",
-            metrics=metrics_to_compute,
-            punctuation_marks=cfg.text_processing.punctuation_marks,
-            output_manifest_path=cfg.output_filename,
-        )
+        output_path = cfg.output_filename if cfg.output_filename else cfg.dataset_manifest
+        with open(output_path, 'w') as f:
+            for sample in all_samples:
+                f.write(json.dumps(sample) + '\n')
+        logging.info(f"Per-sample metrics written to: {output_path}")
 
     # Compute the WER
     cer = word_error_rate(hypotheses=predicted_text, references=ground_truth_text, use_cer=True)
